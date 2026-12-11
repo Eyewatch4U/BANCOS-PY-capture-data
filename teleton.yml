@@ -1,0 +1,86 @@
+name: Meltwater Auto-Capture · Itaú × Teletón
+
+# Segundo capturador del repo: mismo capture_meltwater.py, otro reporte
+# (Teletón Py) y otro endpoint del worker (/ingest-teleton). Corre aparte del
+# capturador de Bancos (meltwater.yml): concurrencia y carpeta de debug propias.
+
+on:
+  # Cron externo (cron-job.org) dispara cada 30 min vía workflow_dispatch.
+  # No usamos schedule porque GitHub Actions en repos privados free se
+  # saltea ejecuciones bajo carga (patrón observado: 1 cada 90 min).
+  workflow_dispatch:
+
+# Solo una ejecución a la vez (evita solapamientos)
+concurrency:
+  group: teleton-capture
+  cancel-in-progress: false
+
+# Permisos para que el step de debug pueda hacer push de logs
+permissions:
+  contents: write
+
+jobs:
+  capture:
+    name: Capturar Itaú × Teletón y enviar al worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar Playwright + Chromium
+        run: |
+          pip install playwright==1.47.0
+          playwright install chromium --with-deps
+
+      - name: Ejecutar capture
+        env:
+          # URL del snapshot público del reporte TELETÓN (secret propio, distinto del de Bancos).
+          # SIN default: si falta el secret MELTWATER_URL_TELETON el run falla a propósito,
+          # para no pisar el sector Teletón con datos del benchmark de bancos.
+          MELTWATER_URL: ${{ secrets.MELTWATER_URL_TELETON }}
+          # Contraseña del reporte público (propia si existe; si no, la del repo; default NSG).
+          MELTWATER_PASSWORD: ${{ secrets.MELTWATER_PASSWORD_TELETON || secrets.MELTWATER_PASSWORD || 'NSG' }}
+          # Endpoint del sector Teletón en el MISMO worker de Itaú.
+          WORKER_INGEST_URL: ${{ secrets.WORKER_INGEST_URL_TELETON || 'https://monitoritau.reports-dca.workers.dev/ingest-teleton' }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN || 'MAKE2026PY' }}
+        run: |
+          mkdir -p debug_output
+          python capture_meltwater.py 2>&1 | tee debug_output/full_log.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Commit debug log to repo (on failure)
+        if: failure()
+        run: |
+          if [ -d debug_output ]; then
+            echo "=== Pushing debug files to repo ==="
+            # Truncar archivos grandes
+            for f in debug_output/*; do
+              if [ -f "$f" ] && [ $(stat -c%s "$f") -gt 100000 ]; then
+                head -c 100000 "$f" > "$f.trunc" && mv "$f.trunc" "$f"
+              fi
+            done
+            # Quitar screenshot (binario que ocupa mucho)
+            rm -f debug_output/final.png
+
+            git config user.email "actions@github.com"
+            git config user.name "github-actions[bot]"
+            rm -rf latest_failure_teleton
+            mkdir -p latest_failure_teleton
+            cp -r debug_output/* latest_failure_teleton/ 2>/dev/null || true
+            git add latest_failure_teleton/
+            git commit -m "debug teleton: failure $(date -u +%Y-%m-%dT%H:%M:%SZ)" || echo "(nothing to commit)"
+            git pull --rebase origin main || true
+            git push
+            echo "=== Debug pushed to latest_failure_teleton/ ==="
+          fi
+
+      - name: Resultado
+        if: always()
+        run: echo "Ejecución finalizada a las $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
